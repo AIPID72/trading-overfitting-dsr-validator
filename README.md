@@ -4,6 +4,8 @@ A zero-dependency Python 3.8+ statistical auditor for closed-trade CSV or TSV ex
 
 ## Six Forensic Pillars (`overfitting_thresholds.md`)
 
+![Trading Strategy Overfitting and DSR Validator Demo](assets/demo_dsr_validator.gif)
+
 1. **Sample Depth (`n_trades`):** Rejects `< 30` closed trades as statistically inconclusive (`30-99` flagged as small-sample caution, `>= 100` baseline).
 2. **Statistical Edge (`t_stat`, `p_value`, `expectancy`):** Evaluates whether mean trade return differs significantly from zero (`t_stat >= 3.00` pass, `< 2.00` fail).
 3. **Multiple-Testing Penalty (`deflated_sharpe_prob`):** Adjusts Sharpe ratio for the number of strategy trials tested (`--trials K`), return skewness, and excess kurtosis (`>= 0.90` pass, `< 0.65` fail).
