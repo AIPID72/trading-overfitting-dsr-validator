@@ -61,3 +61,8 @@ Use this exact validator directly inside Claude Code / AI agents via the free sk
 ## Recommended GitHub Topics SEO
 
 `agent-skills`, `claude-code`, `quant-trading`, `backtesting`, `overfitting`, `deflated-sharpe-ratio`, `python`
+
+## Feedback, Broken Formats & Ratings
+
+- **Report a broken Closed-trade CSV:** Open a [Broken Format Issue](.github/ISSUE_TEMPLATE/broken_format.md) with the sanitized header row (no account numbers) or a [Feature Request](.github/ISSUE_TEMPLATE/feature_request.md).
+- **Found this useful?** Star this repository so other quants can find it, and if you use the Windows offline utility (**MT5/MT4 Backtest & Portfolio Forensics**), an honest rating on [Microsoft Store (`9P76PR240BHM`)](https://apps.microsoft.com/detail/9P76PR240BHM) helps guide the next release.
