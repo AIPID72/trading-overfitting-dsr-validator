@@ -208,7 +208,42 @@ def extract_year(raw: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
-def compute_dsr(values: List[float], trials: int) -> Tuple[float, float, float, float, float]:
+def compute_dsr_from_moments(
+    sr: float,
+    n: int,
+    skew: float,
+    kurt_raw: float,
+    trials: int,
+    trial_sr_std: Optional[float] = None,
+) -> Tuple[float, float]:
+    """Compute Deflated Sharpe Ratio benchmark (sr0) and probability from sample moments."""
+    if n < 2:
+        return 0.0, 0.0
+    if trial_sr_std is not None and trial_sr_std < 0.0:
+        raise ValueError("trial_sr_std must be >= 0")
+
+    k = max(1, trials)
+    if k == 1:
+        sr0 = 0.0
+    else:
+        euler_gamma = 0.5772156649015329
+        z_max = (1.0 - euler_gamma) * norm_ppf(1.0 - 1.0 / k) + euler_gamma * norm_ppf(1.0 - 1.0 / (k * math.e))
+        # Use explicit cross-trial SR std when provided; otherwise scale to per-trade i.i.d. zero-skill null (1/sqrt(n))
+        sr_scale = trial_sr_std if trial_sr_std is not None else (1.0 / math.sqrt(max(n, 1)))
+        sr0 = sr_scale * z_max
+
+    denom_inner = 1.0 - skew * sr + ((kurt_raw - 1.0) / 4.0) * (sr ** 2)
+    denom_inner = max(denom_inner, 1e-6)
+    z_dsr = ((sr - sr0) * math.sqrt(max(n - 1, 1))) / math.sqrt(denom_inner)
+    dsr_prob = norm_cdf(z_dsr)
+    return sr0, dsr_prob
+
+
+def compute_dsr(
+    values: List[float],
+    trials: int,
+    trial_sr_std: Optional[float] = None,
+) -> Tuple[float, float, float, float, float]:
     n = len(values)
     mean_v = statistics.fmean(values)
     stdev_v = statistics.stdev(values) if n >= 2 else 0.0
@@ -224,21 +259,37 @@ def compute_dsr(values: List[float], trials: int) -> Tuple[float, float, float, 
     kurt_excess = (m4 / (m2 ** 2)) - 3.0 if m2 > 1e-12 else 0.0
     kurt_raw = kurt_excess + 3.0
 
-    # Expected maximum Sharpe under null hypothesis of K independent trials
-    k = max(1, trials)
-    if k == 1:
-        sr0 = 0.0
-    else:
-        euler_gamma = 0.5772156649015329
-        sr0 = (1.0 - euler_gamma) * norm_ppf(1.0 - 1.0 / k) + euler_gamma * norm_ppf(1.0 - 1.0 / (k * math.e))
-        # Scale trial null threshold to per-trade Sharpe units
-        sr0 = sr0 / math.sqrt(max(n, 1))
-
-    denom_inner = 1.0 - skew * sr + ((kurt_raw - 1.0) / 4.0) * (sr ** 2)
-    denom_inner = max(denom_inner, 1e-6)
-    z_dsr = ((sr - sr0) * math.sqrt(max(n - 1, 1))) / math.sqrt(denom_inner)
-    dsr_prob = norm_cdf(z_dsr)
+    _, dsr_prob = compute_dsr_from_moments(sr, n, skew, kurt_raw, trials, trial_sr_std=trial_sr_std)
     return sr, t_stat, skew, kurt_excess, dsr_prob
+
+
+def compute_lag1_autocorr(values: List[float]) -> float:
+    """Compute sample lag-1 serial autocorrelation of trade PnL."""
+    n = len(values)
+    if n < 3:
+        return 0.0
+    mean_v = statistics.fmean(values)
+    denom = sum((x - mean_v) ** 2 for x in values)
+    if denom <= 1e-12:
+        return 0.0
+    num = sum((values[i] - mean_v) * (values[i - 1] - mean_v) for i in range(1, n))
+    return num / denom
+
+
+def resample_sequence(values: List[float], rng: random.Random, block_size: int) -> List[float]:
+    """Resample trade sequence via i.i.d. draw (block_size=1) or circular block bootstrap."""
+    n = len(values)
+    if block_size <= 1:
+        return rng.choices(values, k=n)
+    b = min(block_size, n)
+    out: List[float] = []
+    while len(out) < n:
+        start = rng.randrange(n)
+        for offset in range(b):
+            out.append(values[(start + offset) % n])
+            if len(out) == n:
+                break
+    return out
 
 
 def audit_csv(
@@ -248,7 +299,13 @@ def audit_csv(
     trials: int,
     bootstrap_runs: int,
     seed: int,
+    trial_sr_std: Optional[float] = None,
+    block_size: int = 1,
 ) -> Dict[str, object]:
+    if block_size < 1:
+        raise ValueError("block_size must be >= 1")
+    if trial_sr_std is not None and trial_sr_std < 0.0:
+        raise ValueError("trial_sr_std must be >= 0")
     raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
     lines = [ln for ln in raw_text.splitlines() if ln.strip()]
     if len(lines) < 2:
@@ -298,7 +355,9 @@ def audit_csv(
     recovery_factor = float(q2(net_profit / max_dd)) if max_dd > 0 else 999.99
 
     float_pnls = [float(p) for p in pnls]
-    sr, t_stat, skew, kurt_excess, dsr_prob = compute_dsr(float_pnls, trials)
+    sr, t_stat, skew, kurt_excess, dsr_prob = compute_dsr(float_pnls, trials, trial_sr_std=trial_sr_std)
+    sr0, _ = compute_dsr_from_moments(sr, n, skew, kurt_excess + 3.0, trials, trial_sr_std=trial_sr_std)
+    lag1_autocorr = compute_lag1_autocorr(float_pnls)
     p_value = math.erfc(abs(t_stat) / math.sqrt(2.0))
 
     if n > 5:
@@ -314,7 +373,7 @@ def audit_csv(
     boot_means: List[float] = []
     boot_pfs: List[float] = []
     for _ in range(max(1, bootstrap_runs)):
-        sample_seq = rng.choices(float_pnls, k=n)
+        sample_seq = resample_sequence(float_pnls, rng, block_size)
         boot_means.append(statistics.fmean(sample_seq))
         gw = sum(x for x in sample_seq if x > 0.0)
         gl = sum(-x for x in sample_seq if x < 0.0)
@@ -350,6 +409,10 @@ def audit_csv(
         flags.append(f"BOOTSTRAP_P05_NEGATIVE ({boot_mean_p05:.4f})")
     if tot_years >= 2 and pos_years < math.ceil(tot_years * 0.6):
         flags.append(f"INCONSISTENT_YEARS ({pos_years}/{tot_years} positive)")
+    if n >= 30 and lag1_autocorr >= (2.0 / math.sqrt(n)):
+        flags.append(
+            f"SERIAL_AUTOCORR_WARNING (lag1={lag1_autocorr:+.3f}, threshold=+{2.0 / math.sqrt(n):.3f}; positive clustering inflates i.i.d. t-stat/DSR, consider --block-size > 1)"
+        )
 
     if n < 30 or net_profit <= 0 or t_stat < 2.0 or dsr_prob < 0.65 or ex_top5_net <= 0.0:
         verdict = "FAIL"
@@ -362,6 +425,12 @@ def audit_csv(
         "file": str(path),
         "n_trades": n,
         "trials_assumed": trials,
+        "return_frequency": "per_trade_event_time",
+        "annualized": False,
+        "trial_sr_std_mode": "explicit" if trial_sr_std is not None else "iid_null_1_over_sqrt_n",
+        "trial_sr_std_used": round(trial_sr_std if trial_sr_std is not None else (1.0 / math.sqrt(n)), 6),
+        "dsr_benchmark_sr0": round(sr0, 6),
+        "lag1_autocorr": round(lag1_autocorr, 4),
         "net_profit": float(net_profit),
         "gross_profit": float(gross_profit),
         "gross_loss": float(gross_loss),
@@ -381,6 +450,8 @@ def audit_csv(
         "closed_equity_max_dd": float(max_dd),
         "recovery_factor": recovery_factor,
         "bootstrap_runs": bootstrap_runs,
+        "bootstrap_method": "circular_block" if block_size > 1 else "iid_percentile",
+        "bootstrap_block_size": block_size,
         "bootstrap_mean_p05": boot_mean_p05,
         "bootstrap_pf_p05": boot_pf_p05,
         "yearly_pnl": yearly_out,
@@ -397,7 +468,9 @@ def main() -> int:
     parser.add_argument("--pnl-col", default=None, help="Explicit PnL column name")
     parser.add_argument("--date-col", default=None, help="Explicit Date/Time column name")
     parser.add_argument("--trials", type=int, default=10, help="Number of backtest trials tested (default: 10)")
+    parser.add_argument("--trial-sr-std", type=float, default=None, help="Cross-trial non-annualized Sharpe std dev (default: 1/sqrt(N) i.i.d. null)")
     parser.add_argument("--bootstrap", type=int, default=1000, help="Bootstrap resamples (default: 1000)")
+    parser.add_argument("--block-size", type=int, default=1, help="Bootstrap block size; 1=i.i.d., >1=circular block bootstrap (default: 1)")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default: 42)")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     parser.add_argument("--strict", action="store_true", help="Exit with code 2 if verdict == FAIL")
@@ -406,12 +479,24 @@ def main() -> int:
     if not args.csv_path.is_file():
         print(f"ERROR: File not found: {args.csv_path}", file=sys.stderr)
         return 1
-    if args.trials < 1 or args.bootstrap < 1:
-        print("ERROR: --trials and --bootstrap must be >= 1", file=sys.stderr)
+    if args.trials < 1 or args.bootstrap < 1 or args.block_size < 1:
+        print("ERROR: --trials, --bootstrap, and --block-size must be >= 1", file=sys.stderr)
+        return 1
+    if args.trial_sr_std is not None and args.trial_sr_std < 0.0:
+        print("ERROR: --trial-sr-std must be >= 0", file=sys.stderr)
         return 1
 
     try:
-        res = audit_csv(args.csv_path, args.pnl_col, args.date_col, args.trials, args.bootstrap, args.seed)
+        res = audit_csv(
+            args.csv_path,
+            args.pnl_col,
+            args.date_col,
+            args.trials,
+            args.bootstrap,
+            args.seed,
+            trial_sr_std=args.trial_sr_std,
+            block_size=args.block_size,
+        )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
@@ -425,6 +510,7 @@ def main() -> int:
         print(f"t-stat: {res['t_stat']:.3f} (p={res['p_value_two_sided']:.6f}) | DSR Prob: {res['deflated_sharpe_prob']:.4f}")
         print(f"Ex-Top-5 Net: {res['ex_top5_net_profit']:.2f} (PF {res['ex_top5_pf']:.2f}) | MaxDD: {res['closed_equity_max_dd']:.2f}")
         print(f"Bootstrap P05 Mean: {res['bootstrap_mean_p05']:.4f} | P05 PF: {res['bootstrap_pf_p05']:.2f}")
+        print(f"Serial Lag-1 Autocorr: {res['lag1_autocorr']:+.4f} | Bootstrap: {res['bootstrap_method']} (block={res['bootstrap_block_size']})")
         if res["total_years"]:
             print(f"Years Positive: {res['positive_years']}/{res['total_years']} -> {res['yearly_pnl']}")
         if res["flags"]:
